@@ -1,3 +1,4 @@
+/* Lime: patched for the UIScene life cycle that iOS 27's SDK requires, after SDL 3.4 (libsdl-org/SDL b46e26e65aac). */
 /*
   Simple DirectMedia Layer
   Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
@@ -24,6 +25,8 @@
 
 #include "SDL_system.h"
 #include "SDL_uikitmodes.h"
+#include "SDL_uikitvideo.h"
+#import "SDL_uikitscene.h"
 
 #include "../../events/SDL_events_c.h"
 
@@ -355,7 +358,7 @@ SDL_bool UIKit_IsDisplayLandscape(UIScreen *uiscreen)
 {
 #if !TARGET_OS_TV
     if (uiscreen == [UIScreen mainScreen]) {
-        return UIInterfaceOrientationIsLandscape([UIApplication sharedApplication].statusBarOrientation);
+        return UIInterfaceOrientationIsLandscape(UIKit_GetInterfaceOrientation());
     } else
 #endif /* !TARGET_OS_TV */
     {
@@ -525,7 +528,7 @@ void UIKit_QuitModes(_THIS)
 #if !TARGET_OS_TV
 void SDL_OnApplicationDidChangeStatusBarOrientation(void)
 {
-    BOOL isLandscape = UIInterfaceOrientationIsLandscape([UIApplication sharedApplication].statusBarOrientation);
+    BOOL isLandscape = UIInterfaceOrientationIsLandscape(UIKit_GetInterfaceOrientation());
     SDL_VideoDisplay *display = SDL_GetDisplay(0);
 
     if (display) {
@@ -550,7 +553,7 @@ void SDL_OnApplicationDidChangeStatusBarOrientation(void)
             currentmode->h = height;
         }
 
-        switch ([UIApplication sharedApplication].statusBarOrientation) {
+        switch (UIKit_GetInterfaceOrientation()) {
         case UIInterfaceOrientationPortrait:
             orientation = SDL_ORIENTATION_PORTRAIT;
             break;

@@ -1,3 +1,4 @@
+/* Lime: patched for the UIScene life cycle that iOS 27's SDK requires, after SDL 3.4 (libsdl-org/SDL b46e26e65aac). */
 /*
   Simple DirectMedia Layer
   Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
@@ -32,6 +33,7 @@
 #include "../../events/SDL_events_c.h"
 
 #include "SDL_uikitvideo.h"
+#import "SDL_uikitscene.h"
 #include "SDL_uikitevents.h"
 #include "SDL_uikitmodes.h"
 #include "SDL_uikitwindow.h"
@@ -205,9 +207,20 @@ int UIKit_CreateWindow(_THIS, SDL_Window *window)
         }
 #endif /* !TARGET_OS_TV */
 
-        /* ignore the size user requested, and make a fullscreen window */
-        /* !!! FIXME: can we have a smaller view? */
-        uiwindow = [[SDL_uikitwindow alloc] initWithFrame:data.uiscreen.bounds];
+        /* In the application's window scene, where it has one, as the UIScene life cycle needs */
+        uiwindow = nil;
+        if (@available(iOS 13.0, tvOS 13.0, *)) {
+            UIWindowScene *scene = UIKit_GetActiveWindowScene();
+            if (scene != nil && data.uiscreen == [UIScreen mainScreen]) {
+                uiwindow = [[SDL_uikitwindow alloc] initWithWindowScene:scene];
+            }
+        }
+
+        if (uiwindow == nil) {
+            /* ignore the size user requested, and make a fullscreen window */
+            /* !!! FIXME: can we have a smaller view? */
+            uiwindow = [[SDL_uikitwindow alloc] initWithFrame:data.uiscreen.bounds];
+        }
 
         /* put the window on an external display if appropriate. */
         if (data.uiscreen != [UIScreen mainScreen]) {

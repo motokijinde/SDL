@@ -1,3 +1,4 @@
+/* Lime: patched for the UIScene life cycle that iOS 27's SDK requires, after SDL 3.4 (libsdl-org/SDL b46e26e65aac). */
 /*
   Simple DirectMedia Layer
   Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
@@ -41,6 +42,16 @@
  * several major third-party ad APIs (e.g. Google admob) incorrectly assume this
  * property always exists, and will crash if it doesn't. */
 @property (nonatomic) UIWindow *window;
+
+@end
+
+/* The application's delegate on iOS 13 and later, which also delegates its window scenes, so the
+ * application runs in the UIScene life cycle. It extends SDLUIKitDelegate, so what a category adds
+ * to SDLUIKitDelegate, such as an extension's UIApplicationDelegate methods, still applies */
+API_AVAILABLE(ios(13.0), tvos(13.0))
+@interface SDLUIKitSceneDelegate : SDLUIKitDelegate<UIWindowSceneDelegate>
+
++ (NSString *)getSceneDelegateClassName;
 
 @end
 

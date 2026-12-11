@@ -1,3 +1,4 @@
+/* Lime: patched for the UIScene life cycle that iOS 27's SDK requires, after SDL 3.4 (libsdl-org/SDL b46e26e65aac). */
 /*
   Simple DirectMedia Layer
   Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
@@ -32,6 +33,7 @@
 #include "../../events/SDL_events_c.h"
 
 #include "SDL_uikitvideo.h"
+#import "SDL_uikitscene.h"
 #include "SDL_uikitevents.h"
 #include "SDL_uikitmodes.h"
 #include "SDL_uikitwindow.h"
@@ -220,7 +222,7 @@ CGRect UIKit_ComputeViewFrame(SDL_Window *window, UIScreen *screen)
      * https://bugzilla.libsdl.org/show_bug.cgi?id=3505
      * https://bugzilla.libsdl.org/show_bug.cgi?id=3465
      * https://forums.developer.apple.com/thread/65337 */
-    orient = [UIApplication sharedApplication].statusBarOrientation;
+    orient = UIKit_GetInterfaceOrientation();
     landscape = UIInterfaceOrientationIsLandscape(orient) ||
                     !(UIKit_GetSupportedOrientations(window) & (UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown));
     fullscreen = CGRectEqualToRect(screen.bounds, frame);
@@ -292,6 +294,86 @@ void SDL_NSLog(const char *prefix, const char *text)
 SDL_bool SDL_IsIPad(void)
 {
     return ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad);
+}
+
+#if !TARGET_OS_TV
+UIInterfaceOrientation UIKit_GetInterfaceOrientation(void)
+{
+#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000
+    if (@available(iOS 27.0, *)) {
+        UIWindowScene *windowScene = UIKit_GetActiveWindowScene();
+        if (windowScene != nil) {
+            return windowScene.effectiveGeometry.interfaceOrientation;
+        }
+    }
+#endif
+
+    if (@available(iOS 13.0, *)) {
+        UIWindowScene *windowScene = UIKit_GetActiveWindowScene();
+        if (windowScene != nil) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            return windowScene.interfaceOrientation;
+#pragma clang diagnostic pop
+        }
+    }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return [UIApplication sharedApplication].statusBarOrientation;
+#pragma clang diagnostic pop
+}
+#endif /* !TARGET_OS_TV */
+
+static BOOL UIKit_IsExternalDisplayRole(UISceneSessionRole role) API_AVAILABLE(ios(13.0), tvos(13.0));
+static BOOL UIKit_IsExternalDisplayRole(UISceneSessionRole role)
+{
+#if !TARGET_OS_TV
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if ([role isEqualToString:UIWindowSceneSessionRoleExternalDisplay]) {
+        return YES;
+    }
+#pragma clang diagnostic pop
+#if defined(__IPHONE_16_0) && __IPHONE_OS_VERSION_MAX_ALLOWED >= __IPHONE_16_0
+    if (@available(iOS 16.0, tvOS 16.0, *)) {
+        if ([role isEqualToString:UIWindowSceneSessionRoleExternalDisplayNonInteractive]) {
+            return YES;
+        }
+    }
+#endif
+#endif
+    return NO;
+}
+
+UIWindowScene *UIKit_GetActiveWindowScene(void)
+{
+    if (@available(iOS 13.0, tvOS 13.0, *)) {
+        UIWindowScene *inactiveScene = nil;
+        UIWindowScene *anyScene = nil;
+
+        /* The application's own scene, active before one in the foreground before any other */
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]] || UIKit_IsExternalDisplayRole(scene.session.role)) {
+                continue;
+            }
+
+            UIWindowScene *windowScene = (UIWindowScene *)scene;
+            if (windowScene.activationState == UISceneActivationStateForegroundActive) {
+                return windowScene;
+            }
+            if (windowScene.activationState == UISceneActivationStateForegroundInactive && inactiveScene == nil) {
+                inactiveScene = windowScene;
+            }
+            if (anyScene == nil) {
+                anyScene = windowScene;
+            }
+        }
+
+        return inactiveScene != nil ? inactiveScene : anyScene;
+    }
+
+    return nil;
 }
 
 #endif /* SDL_VIDEO_DRIVER_UIKIT */

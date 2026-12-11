@@ -1,3 +1,4 @@
+/* Lime: patched for the UIScene life cycle that iOS 27's SDK requires, after SDL 3.4 (libsdl-org/SDL b46e26e65aac). */
 /*
   Simple DirectMedia Layer
   Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
@@ -30,6 +31,8 @@
 #import "SDL_uikitappdelegate.h"
 #import "SDL_uikitmodes.h"
 #import "SDL_uikitwindow.h"
+#import "SDL_uikitvideo.h"
+#import "SDL_uikitscene.h"
 
 #include "../../events/SDL_events_c.h"
 
@@ -66,7 +69,19 @@ int SDL_UIKitRunApp(int argc, char *argv[], SDL_main_func mainFunction)
 
     /* Give over control to run loop, SDLUIKitDelegate will handle most things from here */
     @autoreleasepool {
-        UIApplicationMain(argc, argv, nil, [SDLUIKitDelegate getAppDelegateClassName]);
+        NSString *name = nil;
+
+        /* The UIScene life cycle on iOS 13 and later, which iOS 27's SDK requires, unless an
+         * application's own delegate, from a category of SDLUIKitDelegate, takes its place */
+        if (@available(iOS 13.0, tvOS 13.0, *)) {
+            if ([[SDLUIKitDelegate getAppDelegateClassName] isEqualToString:@"SDLUIKitDelegate"]) {
+                name = [SDLUIKitSceneDelegate getSceneDelegateClassName];
+            }
+        }
+        if (!name) {
+            name = [SDLUIKitDelegate getAppDelegateClassName];
+        }
+        UIApplicationMain(argc, argv, nil, name);
     }
 
     /* free the memory we used to hold copies of argc and argv */
@@ -89,7 +104,7 @@ SDL_IdleTimerDisabledChanged(void *userdata, const char *name, const char *oldVa
 /* Load a launch image using the old UILaunchImageFile-era naming rules. */
 static UIImage *SDL_LoadLaunchImageNamed(NSString *name, int screenh)
 {
-    UIInterfaceOrientation curorient = [UIApplication sharedApplication].statusBarOrientation;
+    UIInterfaceOrientation curorient = UIKit_GetInterfaceOrientation();
     UIUserInterfaceIdiom idiom = [UIDevice currentDevice].userInterfaceIdiom;
     UIImage *image = nil;
 
@@ -219,7 +234,7 @@ static UIImage *SDL_LoadLaunchImageNamed(NSString *name, int screenh)
         int screenh = (int)([UIScreen mainScreen].bounds.size.height + 0.5);
 
 #if !TARGET_OS_TV
-        UIInterfaceOrientation curorient = [UIApplication sharedApplication].statusBarOrientation;
+        UIInterfaceOrientation curorient = UIKit_GetInterfaceOrientation();
 
         /* We always want portrait-oriented size, to match UILaunchImageSize. */
         if (screenw > screenh) {
@@ -349,6 +364,257 @@ static UIImage *SDL_LoadLaunchImageNamed(NSString *name, int screenh)
 
 @end
 
+static BOOL SDL_UIKitSceneMainStarted = NO;
+
+static BOOL SDL_UIKitIsExternalDisplayScene(UIScene *scene) API_AVAILABLE(ios(13.0), tvos(13.0));
+static BOOL SDL_UIKitIsExternalDisplayScene(UIScene *scene)
+{
+#if !TARGET_OS_TV
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if ([scene.session.role isEqualToString:UIWindowSceneSessionRoleExternalDisplay]) {
+        return YES;
+    }
+#pragma clang diagnostic pop
+#if defined(__IPHONE_16_0) && __IPHONE_OS_VERSION_MAX_ALLOWED >= __IPHONE_16_0
+    if (@available(iOS 16.0, tvOS 16.0, *)) {
+        if ([scene.session.role isEqualToString:UIWindowSceneSessionRoleExternalDisplayNonInteractive]) {
+            return YES;
+        }
+    }
+#endif
+#endif
+    return NO;
+}
+
+@implementation SDLUIKitSceneDelegate {
+    UIWindow *sceneLaunchWindow;
+    NSMutableArray<NSURL *> *launchURLs;
+}
+
++ (NSString *)getSceneDelegateClassName
+{
+    return @"SDLUIKitSceneDelegate";
+}
+
+- (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession options:(UISceneConnectionOptions *)options
+{
+    /* Implementing this says the application supports the UIScene life cycle */
+    UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:@"SDLSceneConfiguration" sessionRole:connectingSceneSession.role];
+    config.delegateClass = [SDLUIKitSceneDelegate class];
+    return config;
+}
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions
+{
+    if (![scene isKindOfClass:[UIWindowScene class]] || SDL_UIKitIsExternalDisplayScene(scene)) {
+        /* An external display's scene is left to mirror the display */
+        return;
+    }
+
+    if (SDL_UIKitSceneMainStarted) {
+        /* The application is already running, so only the URLs passed in are new */
+        for (NSUserActivity *activity in connectionOptions.userActivities) {
+            if (activity.webpageURL) {
+                [self sendDropFileForURL:activity.webpageURL];
+            }
+        }
+        for (UIOpenURLContext *urlContext in connectionOptions.URLContexts) {
+            [self sendDropFileForURL:urlContext.URL];
+        }
+        return;
+    }
+
+    UIWindowScene *windowScene = (UIWindowScene *)scene;
+    windowScene.delegate = self;
+
+    NSBundle *bundle = [NSBundle mainBundle];
+
+#ifdef SDL_IPHONE_LAUNCHSCREEN
+    /* The launch screen stays up until the first time events are pumped, as SDLUIKitDelegate does */
+    UIViewController *vc = nil;
+    NSString *screenname = nil;
+
+#if !TARGET_OS_TV
+    screenname = [bundle objectForInfoDictionaryKey:@"UILaunchStoryboardName"];
+
+    if (screenname) {
+        @try {
+            UIStoryboard *storyboard = [UIStoryboard storyboardWithName:screenname bundle:bundle];
+            __auto_type storyboardVc = [storyboard instantiateInitialViewController];
+            vc = [[SDLLaunchStoryboardViewController alloc] initWithStoryboardViewController:storyboardVc];
+        }
+        @catch (NSException *exception) {
+            /* Do nothing (there's more code to execute below). */
+        }
+    }
+#endif
+
+    if (vc == nil) {
+        vc = [[SDLLaunchScreenController alloc] initWithNibName:screenname bundle:bundle];
+    }
+
+    if (vc.view) {
+        sceneLaunchWindow = [[UIWindow alloc] initWithWindowScene:windowScene];
+        sceneLaunchWindow.frame = windowScene.coordinateSpace.bounds;
+        sceneLaunchWindow.windowLevel = UIWindowLevelNormal + 1.0;
+        sceneLaunchWindow.hidden = NO;
+        sceneLaunchWindow.rootViewController = vc;
+    }
+#endif
+
+    /* Set working directory to resource path */
+    [[NSFileManager defaultManager] changeCurrentDirectoryPath:[bundle resourcePath]];
+
+    /* register a callback for the idletimer hint */
+    SDL_AddHintCallback(SDL_HINT_IDLE_TIMER_DISABLED, SDL_IdleTimerDisabledChanged, NULL);
+
+    /* The URLs the application was opened with wait until it has started, as SDL's event queue
+     * doesn't exist yet (libsdl-org/SDL 290f0c831fe4) */
+    launchURLs = [[NSMutableArray alloc] init];
+    for (NSUserActivity *activity in connectionOptions.userActivities) {
+        if (activity.webpageURL) {
+            [launchURLs addObject:activity.webpageURL];
+        }
+    }
+    for (UIOpenURLContext *urlContext in connectionOptions.URLContexts) {
+        [launchURLs addObject:urlContext.URL];
+    }
+
+    SDL_SetMainReady();
+    SDL_UIKitSceneMainStarted = YES;
+    [self performSelector:@selector(postFinishLaunch) withObject:nil afterDelay:0.0];
+}
+
+#if !TARGET_OS_TV
+- (void)windowScene:(UIWindowScene *)windowScene didUpdateCoordinateSpace:(id<UICoordinateSpace>)previousCoordinateSpace interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation traitCollection:(UITraitCollection *)previousTraitCollection
+{
+    /* The status bar's orientation notification doesn't come in the UIScene life cycle */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (windowScene.interfaceOrientation != previousInterfaceOrientation) {
+        SDL_OnApplicationDidChangeStatusBarOrientation();
+    }
+#pragma clang diagnostic pop
+}
+
+#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000
+- (void)windowScene:(UIWindowScene *)windowScene didUpdateEffectiveGeometry:(UIWindowSceneGeometry *)previousEffectiveGeometry API_AVAILABLE(ios(26.0))
+{
+    if (@available(iOS 27.0, *)) {
+        if (windowScene.effectiveGeometry.interfaceOrientation != previousEffectiveGeometry.interfaceOrientation) {
+            SDL_OnApplicationDidChangeStatusBarOrientation();
+        }
+    }
+}
+#endif
+#endif /* !TARGET_OS_TV */
+
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts
+{
+    for (UIOpenURLContext *context in URLContexts) {
+        [self sendDropFileForURL:context.URL];
+    }
+}
+
+- (void)scene:(UIScene *)scene continueUserActivity:(NSUserActivity *)userActivity
+{
+    if (userActivity.webpageURL) {
+        [self sendDropFileForURL:userActivity.webpageURL];
+    }
+}
+
+/* The application's state follows its scene's, which UIKit reports here rather than to the
+ * application's delegate in the UIScene life cycle */
+- (void)sceneDidBecomeActive:(UIScene *)scene
+{
+    if (!SDL_UIKitIsExternalDisplayScene(scene)) {
+        SDL_OnApplicationDidBecomeActive();
+    }
+}
+
+- (void)sceneWillResignActive:(UIScene *)scene
+{
+    if (!SDL_UIKitIsExternalDisplayScene(scene)) {
+        SDL_OnApplicationWillResignActive();
+    }
+}
+
+- (void)sceneWillEnterForeground:(UIScene *)scene
+{
+    if (!SDL_UIKitIsExternalDisplayScene(scene)) {
+        SDL_OnApplicationWillEnterForeground();
+    }
+}
+
+- (void)sceneDidEnterBackground:(UIScene *)scene
+{
+    if (!SDL_UIKitIsExternalDisplayScene(scene)) {
+        SDL_OnApplicationDidEnterBackground();
+    }
+}
+
+- (void)hideLaunchScreen
+{
+    UIWindow *window = sceneLaunchWindow;
+
+    if (!window || window.hidden) {
+        return;
+    }
+
+    sceneLaunchWindow = nil;
+
+    /* Do a nice animated fade-out (roughly matches the real launch behavior.) */
+    [UIView animateWithDuration:0.2 animations:^{
+        window.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        window.hidden = YES;
+        UIKit_ForceUpdateHomeIndicator(); /* Wait for launch screen to hide so settings are applied to the actual view controller. */
+    }];
+}
+
+- (void)postFinishLaunch
+{
+    /* Hide the launch screen the next time the run loop is run. SDL apps will
+     * have a chance to load resources while the launch screen is still up. */
+    [self performSelector:@selector(hideLaunchScreen) withObject:nil afterDelay:0.0];
+
+    /* And send the URLs the application was opened with, once SDL is running */
+    [self performSelector:@selector(processLaunchURLs) withObject:nil afterDelay:0.0];
+
+    /* run the user's application, passing argc and argv */
+    SDL_iPhoneSetEventPump(SDL_TRUE);
+    exit_status = forward_main(forward_argc, forward_argv);
+    SDL_iPhoneSetEventPump(SDL_FALSE);
+
+    if (sceneLaunchWindow) {
+        sceneLaunchWindow.hidden = YES;
+        sceneLaunchWindow = nil;
+    }
+}
+
+- (void)processLaunchURLs
+{
+    NSArray<NSURL *> *urls = launchURLs;
+    launchURLs = nil;
+    for (NSURL *url in urls) {
+        [self sendDropFileForURL:url];
+    }
+}
+
+- (void)sendDropFileForURL:(NSURL *)url
+{
+    NSURL *fileURL = url.filePathURL;
+    if (fileURL != nil) {
+        SDL_SendDropFile(NULL, fileURL.path.UTF8String);
+    } else {
+        SDL_SendDropFile(NULL, url.absoluteString.UTF8String);
+    }
+    SDL_SendDropComplete(NULL);
+}
+
+@end
+
 @implementation SDLUIKitDelegate {
     UIWindow *launchWindow;
 }
@@ -413,6 +679,13 @@ static UIImage *SDL_LoadLaunchImageNamed(NSString *name, int screenh)
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions
 {
     NSBundle *bundle = [NSBundle mainBundle];
+
+    if (@available(iOS 13.0, tvOS 13.0, *)) {
+        if ([self isKindOfClass:[SDLUIKitSceneDelegate class]]) {
+            /* The application starts when its window scene connects, in SDLUIKitSceneDelegate */
+            return YES;
+        }
+    }
 
 #ifdef SDL_IPHONE_LAUNCHSCREEN
     /* The normal launch screen is displayed until didFinishLaunching returns,
